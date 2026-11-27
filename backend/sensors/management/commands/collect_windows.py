@@ -111,11 +111,15 @@ def battery_percent_from_xml(path):
     return round(max(0.0, min(100.0, full / design * 100)), 1)
 
 def battery_cycles_from_xml(path):
-    """Charge-cycle count from powercfg's battery report. None if the report has none."""
+    """Charge-cycle count from powercfg's battery report. None if the report has none.
+
+    Some laptops write 0 here when they do not track cycles, so 0 is treated as not reported.
+    """
     root = ET.parse(path).getroot()
     for item in root.iter():
         if local_name(item.tag) == 'CycleCount' and item.text and item.text.strip().isdigit():
-            return int(item.text.strip())
+            count = int(item.text.strip())
+            return count if count > 0 else None
     return None
 
 

@@ -152,7 +152,7 @@ def battery_identity_from_xml(path):
             'manufacturer': clean(fields.get('Manufacturer')) or '',
             'manufacture_date': clean(fields.get('ManufactureDate')) or '',
             'design_capacity': _whole_number(fields.get('DesignCapacity')),
-            'cycle_count': _whole_number(fields.get('CycleCount')),
+            'cycle_count': _whole_number(fields.get('CycleCount')) or None,
             'serial_hash': hash_serial(fields.get('SerialNumber')),
         }
     return None
