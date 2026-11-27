@@ -170,3 +170,4 @@ def blackouts(request):
          'bugcheck': b.bugcheck, 'summary': b.summary}
         for b in BlackoutEvent.objects.all()[:5]
     ])
+    
