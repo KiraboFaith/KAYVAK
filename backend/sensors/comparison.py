@@ -287,8 +287,13 @@ def compare_battery(before, after):
         return _not_checked(
             name, 'This battery does not report a serial number, so we cannot tell whether it was replaced.')
 
+    # A reset count often reads 0, which the scan saves as "not reported" (some laptops
+    # write 0 when they do not track cycles). For the same battery, a real count before and
+    # none after is far more likely a reset than a laptop that stopped counting.
+    cycles_maybe_reset = same_serial and bool(cycles_before) and cycles_after is None
+
     if not replaced:
-        signs = battery_service_signs(before, after, cycles_dropped)
+        signs = battery_service_signs(before, after, cycles_dropped, cycles_maybe_reset)
         if signs:
             return {
                 'component': name,
@@ -324,9 +329,13 @@ def compare_battery(before, after):
     }
 
 
-def battery_service_signs(before, after, cycles_dropped):
+def battery_service_signs(before, after, cycles_dropped, cycles_maybe_reset=False):
     """Sentences explaining why the same battery looks worked on. Empty list = no signs."""
     signs = []
+    if cycles_maybe_reset:
+        signs.append(f'It had {before["cycle_count"]} charge cycles in the first scan, but now reports '
+                     'none (0 or missing). This is most likely a reset of the battery\'s controller, '
+                     'which happens when it is rebuilt or refurbished.')
     if cycles_dropped:
         signs.append('Its charge-cycle count went down. The count is only reset when the '
                      'battery\'s controller is reset, which happens when it is rebuilt or refurbished.')

@@ -235,6 +235,19 @@ class ServicedBatteryTests(SimpleTestCase):
         self.assertEqual(result['serviced'], ['Battery'])
         self.assertIn('cycle count went down', component(result, 'Battery')['items'][0]['detail'])
 
+    def test_same_serial_with_cycles_reset_to_zero_is_serviced(self):
+        # A reset count reads 0, which the scan saves as None ("not reported").
+        after = laptop()
+        after['battery']['cycle_count'] = None
+        result = compare(laptop(), after)
+        self.assertEqual(result['serviced'], ['Battery'])
+        self.assertIn('had 412 charge cycles', component(result, 'Battery')['items'][0]['detail'])
+
+    def test_no_cycle_count_in_either_scan_is_not_service(self):
+        before, after = laptop(), laptop()
+        before['battery']['cycle_count'] = after['battery']['cycle_count'] = None
+        self.assertEqual(compare(before, after)['serviced'], [])
+
     def test_same_serial_with_much_more_capacity_is_serviced(self):
         before, after = laptop(), laptop()
         before['battery']['full_charge_capacity'] = 28000
