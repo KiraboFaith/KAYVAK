@@ -14,10 +14,14 @@ PLACEHOLDER_SERIALS = {
     'n/a', 'serial number', 'system serial number',
 }
 
+# PowerOnHours needs an administrator terminal. Without one it comes back empty (null),
+# and the checks that use it are simply skipped.
 DISK_SCRIPT = (
-    "$out = Get-PhysicalDisk | ForEach-Object { [pscustomobject]@{ "
-    "Model = $_.FriendlyName; Serial = $_.SerialNumber; "
-    "MediaType = [string]$_.MediaType; Size = [int64]$_.Size } }; "
+    "$out = Get-PhysicalDisk | ForEach-Object { $d = $_; $rc = $null; "
+    "try { $rc = $d | Get-StorageReliabilityCounter -ErrorAction Stop } catch {} ; "
+    "[pscustomobject]@{ "
+    "Model = $d.FriendlyName; Serial = $d.SerialNumber; "
+    "MediaType = [string]$d.MediaType; Size = [int64]$d.Size; PowerOnHours = $rc.PowerOnHours } }; "
     "ConvertTo-Json -InputObject @($out) -Compress"
 )
 
@@ -44,6 +48,31 @@ OS_SCRIPT = (
     "[pscustomobject]@{ InstallDate = $os.InstallDate.ToString('s'); "
     "Version = $os.Version; Build = $os.BuildNumber } | ConvertTo-Json -Compress"
 )
+
+# When Windows started, woke up and shut down (times in UTC), from the System event log.
+# Used to work out the most hours this laptop can have been switched on between two scans.
+#   Kernel-General 12 = Windows started, 13 = Windows shut down.
+#   Kernel-Power 107 and Power-Troubleshooter 1 = woke from sleep or hibernation.
+# "Oldest" is the first event still in the log: if it is newer than the first scan, the
+# log no longer covers the whole time between the scans.
+POWER_LOG_SCRIPT = (
+    "$oldest = (Get-WinEvent -LogName System -MaxEvents 1 -Oldest -ErrorAction Stop)"
+    ".TimeCreated.ToUniversalTime().ToString('s'); "
+    "$ev = Get-WinEvent -ErrorAction SilentlyContinue -FilterHashtable @{ LogName = 'System'; "
+    "ProviderName = 'Microsoft-Windows-Kernel-General', 'Microsoft-Windows-Kernel-Power', "
+    "'Microsoft-Windows-Power-Troubleshooter'; Id = 1, 12, 13, 107 } | ForEach-Object { "
+    "[pscustomobject]@{ Time = $_.TimeCreated.ToUniversalTime().ToString('s'); "
+    "Provider = $_.ProviderName; Id = $_.Id } }; "
+    "[pscustomobject]@{ Oldest = $oldest; Events = @($ev) } | ConvertTo-Json -Depth 3 -Compress"
+)
+
+# Which events mean "the laptop is on from here" and which mean "off from here".
+POWER_ON_EVENTS = {
+    ('Microsoft-Windows-Kernel-General', 12),
+    ('Microsoft-Windows-Kernel-Power', 107),
+    ('Microsoft-Windows-Power-Troubleshooter', 1),
+}
+POWER_OFF_EVENTS = {('Microsoft-Windows-Kernel-General', 13)}
 
 
 def clean(value):
@@ -89,6 +118,7 @@ def disks_from_json(text):
             'media_type': clean(d.get('MediaType')) or '',
             'size_gb': round(size / 1e9) if size else None,   # drive makers count in 1000s
             'serial_hash': hash_serial(d.get('Serial')),
+            'power_on_hours': d.get('PowerOnHours'),   # None = not read (needs administrator)
         })
     return disks
 
@@ -129,6 +159,23 @@ def windows_from_json(text):
     }
 
 
+def power_log_from_json(text):
+    """Start and stop times of Windows, oldest first. Events we do not use are dropped."""
+    data = json.loads(text)
+    found = data.get('Events') or []
+    if isinstance(found, dict):   # PowerShell gives one object, not a list, for a single event
+        found = [found]
+    events = []
+    for e in found:
+        key = (e.get('Provider'), e.get('Id'))
+        if key in POWER_ON_EVENTS:
+            events.append({'time': e['Time'], 'kind': 'on'})
+        elif key in POWER_OFF_EVENTS:
+            events.append({'time': e['Time'], 'kind': 'off'})
+    events.sort(key=lambda e: e['time'])
+    return {'oldest': clean(data.get('Oldest')), 'events': events}
+
+
 def _local_name(tag):
     return tag.split('}')[-1]   # removes the XML namespace
 
@@ -153,6 +200,7 @@ def battery_identity_from_xml(path):
             'manufacture_date': clean(fields.get('ManufactureDate')) or '',
             'design_capacity': _whole_number(fields.get('DesignCapacity')),
             'cycle_count': _whole_number(fields.get('CycleCount')) or None,
+            'full_charge_capacity': _whole_number(fields.get('FullChargeCapacity')),
             'serial_hash': hash_serial(fields.get('SerialNumber')),
         }
     return None
@@ -160,6 +208,7 @@ def battery_identity_from_xml(path):
 
 # The five parts of a snapshot, in the order we show them.
 SECTIONS = ('disks', 'ram', 'battery', 'display', 'windows')
+# Also saved, but not a part of the laptop: Windows' start and stop times ('power_log').
 
 
 def collect_snapshot(run, read_battery_report):
@@ -179,7 +228,7 @@ def collect_snapshot(run, read_battery_report):
             data[name] = None
             data['errors'][name] = str(error)[:200]
 
-    # The five reads do not depend on each other and mostly wait on Windows, so they run
+    # The reads do not depend on each other and mostly wait on Windows, so they run
     # at the same time. The scan then takes about as long as the slowest one, not the sum.
     jobs = {
         'disks': lambda: disks_from_json(run(DISK_SCRIPT)),
@@ -187,10 +236,11 @@ def collect_snapshot(run, read_battery_report):
         'battery': lambda: battery_identity_from_xml(read_battery_report()),
         'display': lambda: displays_from_json(run(DISPLAY_SCRIPT)),
         'windows': lambda: windows_from_json(run(OS_SCRIPT)),
+        'power_log': lambda: power_log_from_json(run(POWER_LOG_SCRIPT)),
     }
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         for name, getter in jobs.items():
-            pool.submit(read, name, getter)   # leaving the "with" waits for all five
+            pool.submit(read, name, getter)   # leaving the "with" waits for all of them
     return data
 
 

@@ -1,8 +1,20 @@
 import { statusOf } from '../statusStyles';
 import { getCareTips } from '../careTips';
+import { comparisonText } from '../comparisonText';
 
-const RESULT_TEXT = { unchanged: 'Unchanged', changed: 'Changed', not_checked: 'Not checked' };
-const ITEM_TEXT = { unchanged: 'Same', removed: 'Removed', added: 'Added', changed: 'Changed' };
+const RESULT_TEXT = {
+  unchanged: 'Unchanged',
+  changed: 'Changed',
+  serviced: 'Worked on',
+  not_checked: 'Not checked',
+};
+const ITEM_TEXT = {
+  unchanged: 'Same',
+  removed: 'Removed',
+  added: 'Added',
+  changed: 'Changed',
+  serviced: 'Same part, worked on',
+};
 
 // What one scan found, for the printed page.
 function ScanTable({ title, snap, detail }) {
@@ -61,9 +73,7 @@ function RepairEvidence({ scans }) {
           <h3>Comparison</h3>
           <p>
             <strong>
-              {comparison.changed.length === 0
-                ? 'No part changed between the two scans.'
-                : `Changed: ${comparison.changed.join(', ')}.`}
+              {comparisonText(comparison.changed, comparison.serviced || [])}
             </strong>
           </p>
           <table>

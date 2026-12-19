@@ -75,6 +75,7 @@
   font-size: 0.72rem;
 }
 .snap-badge[data-result='changed'],
+.snap-badge[data-result='serviced'],
 .snap-badge[data-result='added'],
 .snap-badge[data-result='removed'] {
   background: var(--warn-soft);

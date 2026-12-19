@@ -6,7 +6,7 @@ from django.test import SimpleTestCase
 
 from .identifiers import (
     battery_identity_from_xml, collect_snapshot, disks_from_json, displays_from_json,
-    hash_serial, ram_from_json, windows_from_json,
+    hash_serial, power_log_from_json, ram_from_json, windows_from_json,
 )
 
 
@@ -31,7 +31,8 @@ class HashSerialTests(SimpleTestCase):
 class ParserTests(SimpleTestCase):
     def test_disks(self):
         text = json.dumps([
-            {'Model': 'TOSHIBA MQ04ABF100', 'Serial': 'X1', 'MediaType': 'HDD', 'Size': 1000204886016},
+            {'Model': 'TOSHIBA MQ04ABF100', 'Serial': 'X1', 'MediaType': 'HDD', 'Size': 1000204886016,
+             'PowerOnHours': 4389},
             {'Model': 'BC511 NVMe', 'Serial': None, 'MediaType': 'SSD', 'Size': 256060514304},
         ])
         disks = disks_from_json(text)
@@ -39,6 +40,8 @@ class ParserTests(SimpleTestCase):
         self.assertEqual(disks[1]['size_gb'], 256)
         self.assertIsNotNone(disks[0]['serial_hash'])
         self.assertIsNone(disks[1]['serial_hash'])
+        self.assertEqual(disks[0]['power_on_hours'], 4389)
+        self.assertIsNone(disks[1]['power_on_hours'])   # not run as administrator
 
     def test_single_object_instead_of_a_list(self):
         one = json.dumps({'Model': 'X', 'Serial': 'S', 'MediaType': 'SSD', 'Size': 500107862016})
@@ -58,6 +61,22 @@ class ParserTests(SimpleTestCase):
         text = json.dumps([{'Manufacturer': 'AUO', 'Product': '2B6D', 'Serial': '0', 'Year': 2020}])
         screen = displays_from_json(text)[0]
         self.assertEqual((screen['manufacturer'], screen['year']), ('AUO', 2020))
+
+    def test_power_log_keeps_start_and_stop_events_in_time_order(self):
+        text = json.dumps({'Oldest': '2026-10-01T08:00:00', 'Events': [
+            {'Time': '2026-12-02T08:00:00', 'Provider': 'Microsoft-Windows-Kernel-General', 'Id': 12},
+            {'Time': '2026-12-01T17:00:00', 'Provider': 'Microsoft-Windows-Kernel-General', 'Id': 13},
+            {'Time': '2026-12-01T12:00:00', 'Provider': 'Microsoft-Windows-Power-Troubleshooter', 'Id': 1},
+            {'Time': '2026-12-01T11:00:00', 'Provider': 'Something-Else', 'Id': 12},
+        ]})
+        log = power_log_from_json(text)
+        self.assertEqual(log['oldest'], '2026-10-01T08:00:00')
+        self.assertEqual([e['kind'] for e in log['events']], ['on', 'off', 'on'])
+
+    def test_power_log_with_a_single_event(self):
+        text = json.dumps({'Oldest': '2026-10-01T08:00:00', 'Events': {
+            'Time': '2026-12-01T17:00:00', 'Provider': 'Microsoft-Windows-Kernel-General', 'Id': 13}})
+        self.assertEqual(len(power_log_from_json(text)['events']), 1)
 
     def test_windows(self):
         info = windows_from_json('{"InstallDate":"2026-01-15T09:30:12","Version":"10.0.26100","Build":"26100"}')
@@ -79,10 +98,11 @@ class BatteryIdentityTests(SimpleTestCase):
         path = self.write(
             '<Id>DELL 1234</Id><Manufacturer>SMP</Manufacturer><SerialNumber>ABC123</SerialNumber>'
             '<ManufactureDate>2021-05-03</ManufactureDate><DesignCapacity>42000</DesignCapacity>'
-            '<CycleCount>412</CycleCount>'
+            '<CycleCount>412</CycleCount><FullChargeCapacity>35100</FullChargeCapacity>'
         )
         battery = battery_identity_from_xml(path)
         self.assertEqual(battery['cycle_count'], 412)
+        self.assertEqual(battery['full_charge_capacity'], 35100)
         self.assertEqual(battery['design_capacity'], 42000)
         self.assertEqual(battery['manufacture_date'], '2021-05-03')
         self.assertIsNotNone(battery['serial_hash'])
