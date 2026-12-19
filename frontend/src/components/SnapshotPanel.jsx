@@ -1,4 +1,5 @@
 import './SnapshotPanel.css';
+import { comparisonText } from '../comparisonText';
 
 const PART_NAMES = {
   disks: 'Storage drive',
@@ -7,8 +8,19 @@ const PART_NAMES = {
   display: 'Screen',
   windows: 'Windows install',
 };
-const RESULT_TEXT = { unchanged: 'Unchanged', changed: 'Changed', not_checked: 'Not checked' };
-const ITEM_TEXT = { unchanged: 'Same', removed: 'Removed', added: 'Added', changed: 'Changed' };
+const RESULT_TEXT = {
+  unchanged: 'Unchanged',
+  changed: 'Changed',
+  serviced: 'Worked on',
+  not_checked: 'Not checked',
+};
+const ITEM_TEXT = {
+  unchanged: 'Same',
+  removed: 'Removed',
+  added: 'Added',
+  changed: 'Changed',
+  serviced: 'Same part, worked on',
+};
 
 function when(iso) {
   return new Date(iso).toLocaleString();
@@ -55,6 +67,7 @@ function SnapshotPanel({ scans }) {
 
   const latest = (label) => (label === 'before' ? before : after);
   const detailOf = (label) => (label === 'before' ? beforeDetail : afterDetail);
+  const serviced = comparison?.serviced || [];
   const unread = (snap) => (snap ? snap.unchecked.map((p) => PART_NAMES[p]) : []);
 
   return (
@@ -105,10 +118,11 @@ function SnapshotPanel({ scans }) {
       {comparison && (
         <>
           <h3 className="snap-heading">3. Comparison</h3>
-          <div className="snap-summary" data-changed={comparison.changed.length > 0}>
-            {comparison.changed.length === 0
-              ? 'No part changed between the two scans.'
-              : `Changed: ${comparison.changed.join(', ')}.`}
+          <div
+            className="snap-summary"
+            data-changed={comparison.changed.length > 0 || serviced.length > 0}
+          >
+            {comparisonText(comparison.changed, serviced)}
           </div>
           <table className="snap-table">
             <thead>

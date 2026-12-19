@@ -5,15 +5,32 @@ Rules that keep the result honest:
 - Serial numbers are compared as fingerprints (see identifiers.hash_serial).
 - If a serial could be read in only one of the two scans, we fall back to model and size,
   so a missing serial does not cause a false alarm.
+- A part with the same serial in both scans can still have been worked on (repaired and put
+  back). That cannot be seen from its identity, so we also look at its condition. When the
+  condition changed in a way normal use cannot explain, the part is "serviced": same part,
+  with signs it was worked on. This is evidence, not proof, and some repairs leave no sign.
 """
+from datetime import datetime, timezone
 
 # A battery that has just been fitted should not already have hundreds of charge cycles.
 # TODO: this is our own cut-off. Replace this note with where the number comes from.
 NEW_BATTERY_CYCLE_LIMIT = 100
 
+# Battery capacity only goes down with use. A rise of this share of the design capacity,
+# with the same battery, points to new cells. Small rises happen after a recalibration.
+# TODO: this is our own cut-off. Replace this note with where the number comes from.
+BATTERY_CAPACITY_RISE = 0.10
+
+# A drive cannot run longer than the laptop it sits in. We allow some slack, because the
+# drive counts in whole hours and Windows' start/stop log is not exact.
+# TODO: our own cut-offs. Replace this note with where the numbers come from.
+DRIVE_HOURS_SLACK = 1.10       # 10% more than the laptop's time switched on
+DRIVE_HOURS_MARGIN = 2         # plus 2 hours
+
 LIMITS = (
     'This check cannot see keyboard, hinge, charging-port or screen-cable work, '
-    'and it cannot tell whether a repair was needed.'
+    'and it cannot tell whether a repair was needed. A part that was repaired and put back '
+    'is only flagged when the repair left a sign we can read (for example reset counters).'
 )
 
 
@@ -51,24 +68,39 @@ def _match(before, after, strong, weak):
     return pairs, left, right
 
 
-def _items(pairs, removed, added, label):
-    items = [{'state': 'unchanged', 'label': label(b), 'detail': note} for b, _a, note in pairs]
+def _items(pairs, removed, added, label, service_signs=lambda b, a: None):
+    """service_signs(before, after) returns a sentence when a matched part shows signs of work."""
+    items = []
+    for b, a, note in pairs:
+        sign = service_signs(b, a)
+        if sign:
+            items.append({'state': 'serviced', 'label': label(b), 'detail': ' '.join(filter(None, [sign, note]))})
+        else:
+            items.append({'state': 'unchanged', 'label': label(b), 'detail': note})
     items += [{'state': 'removed', 'label': label(b), 'detail': 'Present in the first scan only.'} for b in removed]
     items += [{'state': 'added', 'label': label(a), 'detail': 'Present in the second scan only.'} for a in added]
     return items
 
 
 def _result(name, items, notes=None):
-    changed = [i for i in items if i['state'] != 'unchanged']
     removed = sum(1 for i in items if i['state'] == 'removed')
     added = sum(1 for i in items if i['state'] == 'added')
-    if not changed:
-        summary = 'No change.'
+    serviced = sum(1 for i in items if i['state'] == 'serviced')
+    parts = []
+    if removed or added:
+        parts.append(f'{removed} removed, {added} added.')
+    if serviced:
+        parts.append(f'{serviced} kept, but with signs it was worked on.')
+    if removed or added:
+        status = 'changed'
+    elif serviced:
+        status = 'serviced'
     else:
-        summary = f'{removed} removed, {added} added.'
+        status = 'unchanged'
+    summary = ' '.join(parts) or 'No change.'
     return {
         'component': name,
-        'status': 'changed' if changed else 'unchanged',
+        'status': status,
         'summary': summary,
         'items': items,
         'notes': notes or [],
@@ -102,20 +134,95 @@ def display_label(s):
     year = f' ({s["year"]})' if s.get('year') else ''
     return f'{s["manufacturer"]} {s["product_code"]}{year}'.strip() or 'Screen'
 
-def compare_disks(before, after):
+def _utc(text):
+    """A time from a snapshot or the power log. Times without a zone are UTC."""
+    moment = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def laptop_on_hours(power_log, start, end):
+    """The most hours the laptop can have been switched on between two scan times.
+
+    Uses Windows' start, wake and shut-down events. A sleep we cannot see counts as "on",
+    so the result can be too high but never too low: that keeps the drive check from
+    raising false alarms. Returns None when we cannot tell (no log, or the log no longer
+    goes back to the first scan).
+    """
+    if not power_log or not start or not end or not power_log.get('oldest'):
+        return None
+    try:
+        start, end = _utc(start), _utc(end)
+        if _utc(power_log['oldest']) > start:
+            return None
+        events = sorted(
+            (_utc(e['time']), e['kind']) for e in power_log.get('events', [])
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    if end <= start:
+        return None
+
+    seconds = 0.0
+    on, last = True, start            # the laptop was on while the first scan ran
+    for moment, kind in events:
+        if moment <= start or moment >= end:
+            continue
+        if on:
+            seconds += (moment - last).total_seconds()
+        on, last = kind == 'on', moment
+    if on:
+        seconds += (end - last).total_seconds()   # and on while the second scan ran
+    return seconds / 3600
+
+
+def drive_service_signs(before, after, on_hours):
+    """A sentence when the same drive (same serial) shows signs of work, else None."""
+    if not before.get('serial_hash') or before.get('serial_hash') != after.get('serial_hash'):
+        return None   # only judge a drive we are sure is the same one
+    hours_before, hours_after = before.get('power_on_hours'), after.get('power_on_hours')
+    if hours_before is None or hours_after is None:
+        return None
+    if hours_after < hours_before:
+        return (f'Same drive, but its power-on hours went down ({hours_before} to {hours_after}). '
+                'The drive\'s own counters were reset, which does not happen in normal use.')
+    if on_hours is None:
+        return None
+    ran = hours_after - hours_before
+    if ran > on_hours * DRIVE_HOURS_SLACK + DRIVE_HOURS_MARGIN:
+        return (f'Same drive, but it ran for {ran} hours between the scans while this laptop was '
+                f'switched on for at most {on_hours:.0f} hours. It was powered in another machine, '
+                'for example a technician\'s test bench.')
+    return None
+
+
+def compare_disks(before, after, on_hours=None):
+    """on_hours: the most hours the laptop was switched on between the scans (None = unknown)."""
     name = 'Storage drive'
     missing = _both(name, before, after)
     if missing:
         return missing
-
-    
 
     pairs, removed, added = _match(
         before, after,
         strong=lambda d: d.get('serial_hash'),
         weak=lambda d: (d['model'], d.get('size_gb')),
     )
-    return _result(name, _items(pairs, removed, added, disk_label))
+    notes = []
+    hours_read = any(
+        b.get('serial_hash') and b.get('power_on_hours') is not None and a.get('power_on_hours') is not None
+        for b, a, _note in pairs
+    )
+    if hours_read and on_hours is None:
+        notes.append(
+            'We could not tell how long the laptop was switched on between the scans, so we could '
+            'not check whether a drive was powered in another machine.')
+    elif not hours_read and pairs:
+        notes.append(
+            'Drive power-on hours could not be read in both scans (run as administrator), so we '
+            'could not check whether a kept drive was worked on.')
+    items = _items(pairs, removed, added, disk_label,
+                   service_signs=lambda b, a: drive_service_signs(b, a, on_hours))
+    return _result(name, items, notes)
 
 
 def compare_ram(before, after):
@@ -158,16 +265,17 @@ def compare_battery(before, after):
         cycles_before is not None and cycles_after is not None and cycles_after < cycles_before
     )
 
+    same_serial = bool(before.get('serial_hash')) and before.get('serial_hash') == after.get('serial_hash')
     replaced = None   # None = we cannot tell
     if before.get('serial_hash') and after.get('serial_hash'):
-        replaced = before['serial_hash'] != after['serial_hash']
+        replaced = not same_serial
     else:
         for field in ('manufacturer', 'manufacture_date', 'design_capacity'):
             if before.get(field) and after.get(field) and before[field] != after[field]:
                 replaced = True
                 break
-    if cycles_dropped:
-        replaced = True
+    if cycles_dropped and not same_serial:
+        replaced = True   # without a matching serial, a lower count means a different battery
 
     label = after.get('name') or before.get('name') or 'Battery'
     detail = []
@@ -178,9 +286,25 @@ def compare_battery(before, after):
     if replaced is None:
         return _not_checked(
             name, 'This battery does not report a serial number, so we cannot tell whether it was replaced.')
+
+    if not replaced:
+        signs = battery_service_signs(before, after, cycles_dropped)
+        if signs:
+            return {
+                'component': name,
+                'status': 'serviced',
+                'summary': 'Same battery, but with signs it was worked on.',
+                'items': [{'state': 'serviced', 'label': label, 'detail': ' '.join(detail + signs)}],
+                'notes': ['A battery is usually repaired by fitting new cells in the old case '
+                          '("recelling"). The case keeps its serial number, so this is the only way to see it.'],
+            }
+
     if replaced:
-        if cycles_dropped:
+        if cycles_dropped and before.get('serial_hash') and after.get('serial_hash'):
             detail.append('The cycle count went down, which only happens with a different battery.')
+        elif cycles_dropped:
+            detail.append('The cycle count went down. Without a serial number we cannot tell a '
+                          'different battery from the same battery rebuilt with new cells.')
         if cycles_after is not None and cycles_after >= NEW_BATTERY_CYCLE_LIMIT:
             notes.append(
                 f'The battery in the second scan has already been through {cycles_after} charge '
@@ -198,6 +322,20 @@ def compare_battery(before, after):
         'items': [{'state': state, 'label': label, 'detail': ' '.join(detail)}],
         'notes': notes,
     }
+
+
+def battery_service_signs(before, after, cycles_dropped):
+    """Sentences explaining why the same battery looks worked on. Empty list = no signs."""
+    signs = []
+    if cycles_dropped:
+        signs.append('Its charge-cycle count went down. The count is only reset when the '
+                     'battery\'s controller is reset, which happens when it is rebuilt or refurbished.')
+    full_before, full_after = before.get('full_charge_capacity'), after.get('full_charge_capacity')
+    design = after.get('design_capacity') or before.get('design_capacity') or full_before
+    if full_before and full_after and design and full_after - full_before >= design * BATTERY_CAPACITY_RISE:
+        signs.append(f'It now holds {full_after} mWh when full, up from {full_before} mWh. '
+                     'Capacity only goes down with use, so this points to new cells.')
+    return signs
 
 
 def compare_display(before, after):
@@ -248,8 +386,9 @@ def compare_windows(before, after):
 
 def compare(before, after):
     """before and after are snapshot data dictionaries (see identifiers.collect_snapshot)."""
+    on_hours = laptop_on_hours(after.get('power_log'), before.get('taken_at'), after.get('taken_at'))
     components = [
-        compare_disks(before.get('disks'), after.get('disks')),
+        compare_disks(before.get('disks'), after.get('disks'), on_hours),
         compare_ram(before.get('ram'), after.get('ram')),
         compare_battery(before.get('battery'), after.get('battery')),
         compare_display(before.get('display'), after.get('display')),
@@ -258,6 +397,7 @@ def compare(before, after):
     return {
         'components': components,
         'changed': [c['component'] for c in components if c['status'] == 'changed'],
+        'serviced': [c['component'] for c in components if c['status'] == 'serviced'],
         'not_checked': [c['component'] for c in components if c['status'] == 'not_checked'],
         'limits': LIMITS,
     }

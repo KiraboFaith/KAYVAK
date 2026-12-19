@@ -2,7 +2,7 @@ import copy
 
 from django.test import SimpleTestCase
 
-from .comparison import compare, describe_snapshot
+from .comparison import compare, describe_snapshot, laptop_on_hours
 
 
 def laptop():
@@ -128,6 +128,136 @@ class HonestyTests(SimpleTestCase):
         result = compare({}, {})
         self.assertEqual(len(result['not_checked']), 5)
         
+def component(result, name):
+    return next(c for c in result['components'] if c['component'] == name)
+
+
+def power_log(*events, oldest='2026-11-01T00:00:00'):
+    return {'oldest': oldest, 'events': [{'time': t, 'kind': k} for t, k in events]}
+
+
+def scans_a_day_apart(on_events=()):
+    """Before scan at 09:00 on 1 Dec, after scan at 09:00 on 2 Dec (24 hours later)."""
+    before, after = laptop(), laptop()
+    before['taken_at'] = '2026-12-01T09:00:00+00:00'
+    after['taken_at'] = '2026-12-02T09:00:00+00:00'
+    after['power_log'] = power_log(*on_events)
+    for disk in before['disks']:
+        disk['power_on_hours'] = 1000
+    for disk in after['disks']:
+        disk['power_on_hours'] = 1000
+    return before, after
+
+
+class LaptopOnHoursTests(SimpleTestCase):
+    START, END = '2026-12-01T09:00:00+00:00', '2026-12-02T09:00:00+00:00'
+
+    def test_switched_off_overnight(self):
+        log = power_log(('2026-12-01T17:00:00', 'off'), ('2026-12-02T08:00:00', 'on'))
+        self.assertAlmostEqual(laptop_on_hours(log, self.START, self.END), 9)
+
+    def test_never_switched_off_counts_the_whole_time(self):
+        self.assertAlmostEqual(laptop_on_hours(power_log(), self.START, self.END), 24)
+
+    def test_events_outside_the_scans_are_ignored(self):
+        log = power_log(('2026-11-30T17:00:00', 'off'), ('2026-12-03T08:00:00', 'off'))
+        self.assertAlmostEqual(laptop_on_hours(log, self.START, self.END), 24)
+
+    def test_a_log_that_does_not_reach_back_to_the_first_scan_gives_none(self):
+        log = power_log(oldest='2026-12-01T12:00:00')
+        self.assertIsNone(laptop_on_hours(log, self.START, self.END))
+
+    def test_no_log_gives_none(self):
+        self.assertIsNone(laptop_on_hours(None, self.START, self.END))
+        self.assertIsNone(laptop_on_hours({'oldest': 'not a date', 'events': []}, self.START, self.END))
+
+
+class ServicedDriveTests(SimpleTestCase):
+    """A drive taken out, worked on and put back keeps its serial, so we look at its hours."""
+
+    def test_normal_use_is_not_service(self):
+        before, after = scans_a_day_apart()
+        after['disks'][0]['power_on_hours'] = 1020       # 20 of the 24 hours
+        result = compare(before, after)
+        self.assertEqual(result['changed'], [])
+        self.assertEqual(result['serviced'], [])
+
+    def test_a_drive_that_ran_while_the_laptop_was_off_is_serviced(self):
+        before, after = scans_a_day_apart([('2026-12-01T09:30:00', 'off'), ('2026-12-02T08:30:00', 'on')])
+        after['disks'][0]['power_on_hours'] = 1015       # laptop was on for about 1 hour
+        result = compare(before, after)
+        self.assertEqual(result['serviced'], ['Storage drive'])
+        self.assertEqual(result['changed'], [])
+        drive = component(result, 'Storage drive')
+        states = sorted(i['state'] for i in drive['items'])
+        self.assertEqual(states, ['serviced', 'unchanged'])
+        self.assertIn('another machine', next(i['detail'] for i in drive['items'] if i['state'] == 'serviced'))
+
+    def test_power_on_hours_going_down_is_serviced_even_without_a_power_log(self):
+        before, after = scans_a_day_apart()
+        del after['power_log']
+        after['disks'][1]['power_on_hours'] = 3
+        result = compare(before, after)
+        self.assertEqual(result['serviced'], ['Storage drive'])
+        self.assertIn('went down', component(result, 'Storage drive')['items'][1]['detail'])
+
+    def test_no_power_log_means_the_hours_check_is_skipped_and_said_so(self):
+        before, after = scans_a_day_apart()
+        del after['power_log']
+        after['disks'][0]['power_on_hours'] = 1500
+        result = compare(before, after)
+        self.assertEqual(result['serviced'], [])
+        self.assertIn('could not tell how long', component(result, 'Storage drive')['notes'][0])
+
+    def test_a_drive_matched_without_a_serial_is_not_judged(self):
+        before, after = scans_a_day_apart([('2026-12-01T09:30:00', 'off')])
+        before['disks'][0]['serial_hash'] = after['disks'][0]['serial_hash'] = None
+        after['disks'][0]['power_on_hours'] = 1500
+        self.assertEqual(compare(before, after)['serviced'], [])
+
+    def test_a_swapped_drive_is_still_changed_not_serviced(self):
+        before, after = scans_a_day_apart()
+        after['disks'][1] = {'model': 'WD Blue SN570', 'media_type': 'SSD', 'size_gb': 500,
+                             'serial_hash': 'cccc', 'power_on_hours': 2}
+        result = compare(before, after)
+        self.assertEqual(result['changed'], ['Storage drive'])
+        self.assertEqual(result['serviced'], [])
+
+
+class ServicedBatteryTests(SimpleTestCase):
+    """A recelled battery keeps its case and serial, but its counters and capacity give it away."""
+
+    def test_same_serial_with_cycles_reset_is_serviced_not_replaced(self):
+        after = laptop()
+        after['battery']['cycle_count'] = 1
+        result = compare(laptop(), after)
+        self.assertEqual(result['changed'], [])
+        self.assertEqual(result['serviced'], ['Battery'])
+        self.assertIn('cycle count went down', component(result, 'Battery')['items'][0]['detail'])
+
+    def test_same_serial_with_much_more_capacity_is_serviced(self):
+        before, after = laptop(), laptop()
+        before['battery']['full_charge_capacity'] = 28000
+        after['battery']['full_charge_capacity'] = 41000
+        after['battery']['cycle_count'] = 413
+        result = compare(before, after)
+        self.assertEqual(result['serviced'], ['Battery'])
+        self.assertIn('41000 mWh', component(result, 'Battery')['items'][0]['detail'])
+
+    def test_a_small_rise_after_recalibration_is_not_service(self):
+        before, after = laptop(), laptop()
+        before['battery']['full_charge_capacity'] = 30000
+        after['battery']['full_charge_capacity'] = 31500     # under 10% of 42000
+        self.assertEqual(compare(before, after)['serviced'], [])
+
+    def test_a_different_serial_is_still_a_different_battery(self):
+        after = laptop()
+        after['battery'] = dict(after['battery'], serial_hash='bat2', cycle_count=1)
+        result = compare(laptop(), after)
+        self.assertEqual(result['changed'], ['Battery'])
+        self.assertEqual(result['serviced'], [])
+
+
 class DescribeSnapshotTests(SimpleTestCase):
     def test_every_part_is_listed_in_the_same_order_as_the_comparison(self):
         parts = describe_snapshot(laptop())
